@@ -1,0 +1,160 @@
+# ════════════════════════════════════════════════════════════════════════
+# QuantAlpha AI — Model Promotion Deployment
+# ════════════════════════════════════════════════════════════════════════
+#
+# Triggered ONLY when a model-promotion PR is merged to main.
+# This is the human-approved step that actually deploys a new model
+# to serve real predictions.
+#
+# Steps:
+#   1. Promote Challenger in MLflow registry (Staging → Production)
+#   2. Archive old Champion (Production → Archived)
+#   3. Signal backend to hot-reload the new model (zero downtime)
+#   4. Verify the new model is serving correctly
+#   5. Log the deployment to the audit trail
+# ════════════════════════════════════════════════════════════════════════
+
+name: "🚀 Deploy Promoted Model"
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+    paths:
+      - "backend/model_versions/current_challenger.txt"
+
+env:
+  PYTHON_VERSION: "3.11"
+  MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+  DATABASE_URL: ${{ secrets.DATABASE_URL }}
+
+jobs:
+  # Only run if the PR was actually merged (not just closed)
+  deploy:
+    name: "🚀 Deploy Model to Production"
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production  # Requires environment protection rules
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          pip install -r backend/requirements.txt
+
+      - name: Read Challenger version
+        id: version
+        run: |
+          VERSION=$(head -1 backend/model_versions/current_challenger.txt)
+          echo "challenger_version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Promoting model version: $VERSION"
+
+      # Step 1: Promote in MLflow registry
+      - name: Promote model in MLflow
+        id: promote
+        env:
+          CHALLENGER_VERSION: ${{ steps.version.outputs.challenger_version }}
+        run: |
+          cd backend
+          python -m app.ml.scripts.promote_model \
+            --version "$CHALLENGER_VERSION" \
+            --action promote \
+            2>&1 | tee /tmp/promote.log
+
+          # Capture the old champion version for rollback reference
+          OLD_CHAMPION=$(grep 'OLD_CHAMPION=' /tmp/promote.log | cut -d= -f2)
+          echo "old_champion=$OLD_CHAMPION" >> $GITHUB_OUTPUT
+
+      # Step 2: Signal backend to hot-reload
+      - name: Trigger model hot-reload
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+          CHALLENGER_VERSION: ${{ steps.version.outputs.challenger_version }}
+        run: |
+          # Send reload signal to the backend API
+          # The backend keeps serving the old model until the new one
+          # is confirmed loaded (zero downtime)
+          HTTP_STATUS=$(curl -s -o /tmp/reload_response.json -w "%{http_code}" \
+            -X POST "${BACKEND_URL}/api/v1/admin/model/reload" \
+            -H "Authorization: Bearer ${DEPLOY_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"version\": \"${CHALLENGER_VERSION}\"}")
+
+          echo "Reload response: $HTTP_STATUS"
+          cat /tmp/reload_response.json
+
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "::error::Model reload failed with HTTP $HTTP_STATUS"
+            exit 1
+          fi
+
+      # Step 3: Verify new model is serving
+      - name: Verify deployment
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+          CHALLENGER_VERSION: ${{ steps.version.outputs.challenger_version }}
+        run: |
+          # Wait for reload to complete
+          sleep 10
+
+          # Health check: verify the serving model version matches
+          for i in 1 2 3 4 5; do
+            SERVING_VERSION=$(curl -s \
+              "${BACKEND_URL}/api/v1/admin/model/status" \
+              -H "Authorization: Bearer ${DEPLOY_TOKEN}" \
+              | python3 -c "import sys,json; print(json.load(sys.stdin).get('model_version',''))")
+
+            if [ "$SERVING_VERSION" = "$CHALLENGER_VERSION" ]; then
+              echo "✅ Deployment verified: serving $SERVING_VERSION"
+              exit 0
+            fi
+
+            echo "Attempt $i: serving $SERVING_VERSION, expected $CHALLENGER_VERSION. Retrying..."
+            sleep 5
+          done
+
+          echo "::error::Deployment verification failed after 5 attempts"
+          exit 1
+
+      # Step 4: Log deployment
+      - name: Log deployment to audit
+        if: always()
+        env:
+          CHALLENGER_VERSION: ${{ steps.version.outputs.challenger_version }}
+          OLD_CHAMPION: ${{ steps.promote.outputs.old_champion }}
+        run: |
+          cd backend
+          python -m app.ml.scripts.log_deployment \
+            --new-version "$CHALLENGER_VERSION" \
+            --old-version "$OLD_CHAMPION" \
+            --status "${{ job.status }}" \
+            --trigger "github-actions" \
+            --pr-number "${{ github.event.pull_request.number }}"
+
+      - name: Deployment summary
+        if: always()
+        env:
+          CHALLENGER_VERSION: ${{ steps.version.outputs.challenger_version }}
+          OLD_CHAMPION: ${{ steps.promote.outputs.old_champion }}
+        run: |
+          echo "## 🚀 Model Deployment" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| | Version |" >> $GITHUB_STEP_SUMMARY
+          echo "|---|---------|" >> $GITHUB_STEP_SUMMARY
+          echo "| New Champion | \`$CHALLENGER_VERSION\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Archived | \`$OLD_CHAMPION\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Status | ${{ job.status }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| PR | #${{ github.event.pull_request.number }} |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "To rollback: Run the [Emergency Rollback](../actions/workflows/rollback.yml) workflow." >> $GITHUB_STEP_SUMMARY

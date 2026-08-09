@@ -1,0 +1,429 @@
+# ════════════════════════════════════════════════════════════════════════
+# QuantAlpha AI — Weekly Retraining Pipeline
+# ════════════════════════════════════════════════════════════════════════
+#
+# Cadence: Every Friday at 4:30 PM IST (11:00 UTC) after NSE market close.
+#
+# Pipeline:
+#   1. pull-data       → Fetch past week's market data
+#   2. retrain         → Train Challenger model on updated dataset
+#   3. evaluate        → Run evaluation harness (Champion vs Challenger)
+#   4. gate-check      → Apply 6 promotion gates
+#   5. open-pr         → If gates pass, open a PR with comparison report
+#                         (human must approve before promotion happens)
+#
+# The promotion itself is a SEPARATE workflow triggered by PR merge.
+# Full automation of "replace the model touching real money" without
+# a human checkpoint is explicitly avoided.
+# ════════════════════════════════════════════════════════════════════════
+
+name: "🔄 Weekly Model Retraining"
+
+on:
+  schedule:
+    # Every Friday at 11:00 UTC (4:30 PM IST, after NSE close at 3:30 PM)
+    - cron: "0 11 * * 5"
+
+  # Allow manual trigger for debugging or off-cycle retraining
+  workflow_dispatch:
+    inputs:
+      engine:
+        description: "Engine to retrain (or 'all' for full cycle)"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - FUNDAMENTAL
+          - TECHNICAL
+          - CASH_FLOW
+          - SENTIMENT
+          - MACRO
+          - SECTOR
+          - RISK
+          - PREDICTION
+      trading_mode:
+        description: "Trading mode"
+        required: true
+        default: "POSITION"
+        type: choice
+        options:
+          - SWING
+          - POSITION
+          - LONG_TERM
+      force_retrain:
+        description: "Force retrain even if not due per schedule"
+        required: false
+        default: false
+        type: boolean
+
+env:
+  PYTHON_VERSION: "3.11"
+  MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+  DATABASE_URL: ${{ secrets.DATABASE_URL }}
+  REDIS_URL: ${{ secrets.REDIS_URL }}
+
+# Only one retraining cycle can run at a time
+concurrency:
+  group: retraining-cycle
+  cancel-in-progress: false  # Never cancel a running retraining job
+
+jobs:
+  # ──────────────────────────────────────────────────────────────────────
+  # Job 1: Pull Latest Market Data
+  # ──────────────────────────────────────────────────────────────────────
+  pull-data:
+    name: "📥 Pull Latest Market Data"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      new_rows: ${{ steps.pull.outputs.new_rows }}
+      data_end_date: ${{ steps.pull.outputs.data_end_date }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          pip install -r backend/requirements.txt
+
+      - name: Pull latest week's data
+        id: pull
+        env:
+          DATA_API_KEY: ${{ secrets.DATA_API_KEY }}
+          BSE_API_KEY: ${{ secrets.BSE_API_KEY }}
+        run: |
+          cd backend
+          python -m app.ml.scripts.pull_weekly_data \
+            --output-dir /tmp/weekly_data \
+            2>&1 | tee /tmp/pull_data.log
+
+          # Parse outputs from the script
+          echo "new_rows=$(grep 'NEW_ROWS=' /tmp/pull_data.log | cut -d= -f2)" >> $GITHUB_OUTPUT
+          echo "data_end_date=$(grep 'DATA_END=' /tmp/pull_data.log | cut -d= -f2)" >> $GITHUB_OUTPUT
+
+      - name: Upload data artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: weekly-data
+          path: /tmp/weekly_data/
+          retention-days: 30
+
+      - name: Upload pull log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pull-data-log
+          path: /tmp/pull_data.log
+          retention-days: 90
+
+  # ──────────────────────────────────────────────────────────────────────
+  # Job 2: Retrain Challenger Model
+  # ──────────────────────────────────────────────────────────────────────
+  retrain:
+    name: "🏋️ Train Challenger Model"
+    needs: pull-data
+    runs-on: ubuntu-latest
+    timeout-minutes: 120  # 2 hours max for training
+    outputs:
+      challenger_version: ${{ steps.train.outputs.challenger_version }}
+      training_metrics: ${{ steps.train.outputs.training_metrics }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          pip install -r backend/requirements.txt
+
+      - name: Download weekly data
+        uses: actions/download-artifact@v4
+        with:
+          name: weekly-data
+          path: /tmp/weekly_data/
+
+      - name: Train Challenger model
+        id: train
+        env:
+          ENGINE: ${{ github.event.inputs.engine || 'all' }}
+          TRADING_MODE: ${{ github.event.inputs.trading_mode || 'POSITION' }}
+          FORCE: ${{ github.event.inputs.force_retrain || 'false' }}
+        run: |
+          cd backend
+          python -m app.ml.scripts.train_challenger \
+            --engine "$ENGINE" \
+            --trading-mode "$TRADING_MODE" \
+            --data-dir /tmp/weekly_data \
+            --output-dir /tmp/challenger \
+            --force "$FORCE" \
+            2>&1 | tee /tmp/train.log
+
+          echo "challenger_version=$(grep 'CHALLENGER_VERSION=' /tmp/train.log | cut -d= -f2)" >> $GITHUB_OUTPUT
+          echo "training_metrics=$(grep 'TRAINING_METRICS_JSON=' /tmp/train.log | cut -d= -f2)" >> $GITHUB_OUTPUT
+
+      - name: Upload Challenger artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: challenger-model
+          path: /tmp/challenger/
+          retention-days: 90
+
+      - name: Upload training log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: training-log
+          path: /tmp/train.log
+          retention-days: 90
+
+  # ──────────────────────────────────────────────────────────────────────
+  # Job 3: Evaluate Champion vs Challenger
+  # ──────────────────────────────────────────────────────────────────────
+  evaluate:
+    name: "📊 Evaluate Champion vs Challenger"
+    needs: retrain
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      evaluation_passed: ${{ steps.evaluate.outputs.passed }}
+      decision: ${{ steps.evaluate.outputs.decision }}
+      report_path: ${{ steps.evaluate.outputs.report_path }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          pip install -r backend/requirements.txt
+
+      - name: Download Challenger artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: challenger-model
+          path: /tmp/challenger/
+
+      - name: Run evaluation harness
+        id: evaluate
+        env:
+          CHALLENGER_VERSION: ${{ needs.retrain.outputs.challenger_version }}
+          ENGINE: ${{ github.event.inputs.engine || 'all' }}
+          TRADING_MODE: ${{ github.event.inputs.trading_mode || 'POSITION' }}
+        run: |
+          cd backend
+          python -m app.ml.scripts.evaluate_models \
+            --challenger-dir /tmp/challenger \
+            --challenger-version "$CHALLENGER_VERSION" \
+            --engine "$ENGINE" \
+            --trading-mode "$TRADING_MODE" \
+            --report-dir /tmp/evaluation_report \
+            2>&1 | tee /tmp/evaluate.log
+
+          # Parse the gate decision
+          DECISION=$(grep 'PROMOTION_DECISION=' /tmp/evaluate.log | cut -d= -f2)
+          echo "decision=$DECISION" >> $GITHUB_OUTPUT
+
+          if [ "$DECISION" = "PROMOTE" ] || [ "$DECISION" = "NO_CHAMPION" ]; then
+            echo "passed=true" >> $GITHUB_OUTPUT
+          else
+            echo "passed=false" >> $GITHUB_OUTPUT
+          fi
+
+          echo "report_path=/tmp/evaluation_report" >> $GITHUB_OUTPUT
+
+      - name: Upload evaluation report
+        uses: actions/upload-artifact@v4
+        with:
+          name: evaluation-report
+          path: /tmp/evaluation_report/
+          retention-days: 90
+
+      - name: Upload evaluation log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evaluation-log
+          path: /tmp/evaluate.log
+          retention-days: 90
+
+  # ──────────────────────────────────────────────────────────────────────
+  # Job 4: Gate Check — Block or Proceed
+  # ──────────────────────────────────────────────────────────────────────
+  gate-check:
+    name: "🚦 Promotion Gate Check"
+    needs: evaluate
+    runs-on: ubuntu-latest
+    outputs:
+      should_promote: ${{ needs.evaluate.outputs.evaluation_passed }}
+
+    steps:
+      - name: Gate decision
+        run: |
+          DECISION="${{ needs.evaluate.outputs.decision }}"
+          PASSED="${{ needs.evaluate.outputs.evaluation_passed }}"
+
+          echo "══════════════════════════════════════════════"
+          echo "  PROMOTION GATE DECISION: $DECISION"
+          echo "══════════════════════════════════════════════"
+
+          if [ "$DECISION" = "BLOCK" ]; then
+            echo "::error::🚫 Challenger model BLOCKED — dangerous regression detected. See evaluation report."
+            exit 1
+          fi
+
+          if [ "$PASSED" = "false" ]; then
+            echo "::warning::⏸ Champion RETAINED — Challenger did not pass all gates."
+            echo "See evaluation report artifact for details."
+          else
+            echo "✅ Challenger passed all gates. Opening PR for human review."
+          fi
+
+  # ──────────────────────────────────────────────────────────────────────
+  # Job 5: Open PR for Human Review (only if gates pass)
+  # ──────────────────────────────────────────────────────────────────────
+  open-pr:
+    name: "📋 Open Promotion PR"
+    needs: [gate-check, evaluate, retrain]
+    if: needs.evaluate.outputs.evaluation_passed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download evaluation report
+        uses: actions/download-artifact@v4
+        with:
+          name: evaluation-report
+          path: /tmp/evaluation_report/
+
+      - name: Create promotion branch
+        env:
+          CHALLENGER_VERSION: ${{ needs.retrain.outputs.challenger_version }}
+        run: |
+          BRANCH="model-promotion/$CHALLENGER_VERSION"
+          git checkout -b "$BRANCH"
+
+          # Update the model version reference file
+          echo "$CHALLENGER_VERSION" > backend/model_versions/current_challenger.txt
+          echo "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> backend/model_versions/current_challenger.txt
+
+          # Copy evaluation report into the repo for review
+          mkdir -p backend/model_versions/reports
+          cp /tmp/evaluation_report/*.json backend/model_versions/reports/ 2>/dev/null || true
+          cp /tmp/evaluation_report/*.md backend/model_versions/reports/ 2>/dev/null || true
+
+          git config user.name "QuantAlpha MLOps Bot"
+          git config user.email "mlops-bot@quantalpha.ai"
+          git add .
+          git commit -m "chore(ml): promote model $CHALLENGER_VERSION
+
+          Automated champion/challenger evaluation passed all gates.
+          See attached report for metrics comparison.
+
+          Decision: PROMOTE
+          Challenger: $CHALLENGER_VERSION"
+
+          git push origin "$BRANCH"
+
+      - name: Create Pull Request
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHALLENGER_VERSION: ${{ needs.retrain.outputs.challenger_version }}
+          DECISION: ${{ needs.evaluate.outputs.decision }}
+        run: |
+          # Build PR body from evaluation report
+          REPORT_BODY=""
+          if [ -f /tmp/evaluation_report/comparison.md ]; then
+            REPORT_BODY=$(cat /tmp/evaluation_report/comparison.md)
+          fi
+
+          BRANCH="model-promotion/$CHALLENGER_VERSION"
+
+          gh pr create \
+            --base main \
+            --head "$BRANCH" \
+            --title "🤖 Model Promotion: $CHALLENGER_VERSION" \
+            --body "## Champion / Challenger Evaluation Report
+
+          **Decision**: ✅ **$DECISION** — All 6 promotion gates passed.
+
+          > ⚠️ **This PR promotes a model that will serve real investment predictions.**
+          > Review the metrics below carefully before approving.
+
+          ---
+
+          $REPORT_BODY
+
+          ---
+
+          ### How to proceed
+          - **Approve & merge** → Triggers the deployment workflow, promotes Challenger to Production
+          - **Close without merging** → Champion stays, Challenger is discarded
+          - **Request changes** → Add comments, ask for investigation
+
+          ### Rollback
+          If the promoted model misbehaves after deployment, run the
+          [Emergency Rollback workflow](../actions/workflows/rollback.yml) manually.
+
+          ---
+          *Generated by QuantAlpha MLOps Pipeline • Cycle $(date -u +%Y-%m-%d)*" \
+            --label "mlops,model-promotion" \
+            --reviewer "${{ secrets.ML_REVIEWER_TEAM || 'ml-team' }}"
+
+  # ──────────────────────────────────────────────────────────────────────
+  # Notify on any outcome
+  # ──────────────────────────────────────────────────────────────────────
+  notify:
+    name: "📣 Notify"
+    needs: [pull-data, retrain, evaluate, gate-check]
+    if: always()
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Summary
+        env:
+          DECISION: ${{ needs.evaluate.outputs.decision }}
+          NEW_ROWS: ${{ needs.pull-data.outputs.new_rows }}
+          CHALLENGER: ${{ needs.retrain.outputs.challenger_version }}
+        run: |
+          echo "## 🔄 Weekly Retraining Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Step | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|------|--------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Data Pull | ${{ needs.pull-data.result }} (${NEW_ROWS:-0} new rows) |" >> $GITHUB_STEP_SUMMARY
+          echo "| Training | ${{ needs.retrain.result }} (${CHALLENGER:-unknown}) |" >> $GITHUB_STEP_SUMMARY
+          echo "| Evaluation | ${{ needs.evaluate.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Gate Check | ${{ needs.gate-check.result }} (${DECISION:-N/A}) |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          if [ "$DECISION" = "PROMOTE" ] || [ "$DECISION" = "NO_CHAMPION" ]; then
+            echo "✅ **Promotion PR opened** — awaiting human review." >> $GITHUB_STEP_SUMMARY
+          elif [ "$DECISION" = "BLOCK" ]; then
+            echo "🚫 **Challenger BLOCKED** — dangerous regression detected." >> $GITHUB_STEP_SUMMARY
+          else
+            echo "⏸ **Champion retained** — Challenger did not improve enough." >> $GITHUB_STEP_SUMMARY
+          fi

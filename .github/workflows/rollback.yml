@@ -1,0 +1,185 @@
+# ════════════════════════════════════════════════════════════════════════
+# QuantAlpha AI — Emergency Model Rollback
+# ════════════════════════════════════════════════════════════════════════
+#
+# MANUALLY TRIGGERED — use when a live model misbehaves after promotion.
+#
+# One-click rollback:
+#   1. Read audit log to find the previous Champion version
+#   2. Promote the archived model back to Production in MLflow
+#   3. Demote the current (bad) model to Archived
+#   4. Hot-reload the backend to serve the restored model
+#   5. Verify and log the rollback
+#
+# NEVER deletes models — the bad model is archived for investigation.
+# ════════════════════════════════════════════════════════════════════════
+
+name: "🔙 Emergency Model Rollback"
+
+on:
+  workflow_dispatch:
+    inputs:
+      engine:
+        description: "Engine to rollback"
+        required: true
+        type: choice
+        options:
+          - FUNDAMENTAL
+          - TECHNICAL
+          - CASH_FLOW
+          - SENTIMENT
+          - MACRO
+          - SECTOR
+          - RISK
+          - PREDICTION
+      rollback_version:
+        description: "Specific version to rollback to (leave empty for auto — previous Champion)"
+        required: false
+        type: string
+      reason:
+        description: "Reason for rollback (logged to audit trail)"
+        required: true
+        type: string
+
+env:
+  PYTHON_VERSION: "3.11"
+  MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+  DATABASE_URL: ${{ secrets.DATABASE_URL }}
+
+jobs:
+  rollback:
+    name: "🔙 Rollback ${{ github.event.inputs.engine }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production  # Same protection rules as deployment
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          pip install -r backend/requirements.txt
+
+      - name: Determine rollback target
+        id: target
+        env:
+          ENGINE: ${{ github.event.inputs.engine }}
+          EXPLICIT_VERSION: ${{ github.event.inputs.rollback_version }}
+        run: |
+          cd backend
+
+          if [ -n "$EXPLICIT_VERSION" ]; then
+            echo "rollback_version=$EXPLICIT_VERSION" >> $GITHUB_OUTPUT
+            echo "Using explicitly specified version: $EXPLICIT_VERSION"
+          else
+            # Auto-detect: find previous Champion from audit log
+            PREVIOUS=$(python -m app.ml.scripts.find_previous_champion \
+              --engine "$ENGINE")
+            echo "rollback_version=$PREVIOUS" >> $GITHUB_OUTPUT
+            echo "Auto-detected previous Champion: $PREVIOUS"
+          fi
+
+      - name: Execute rollback
+        id: rollback
+        env:
+          ENGINE: ${{ github.event.inputs.engine }}
+          TARGET_VERSION: ${{ steps.target.outputs.rollback_version }}
+          REASON: ${{ github.event.inputs.reason }}
+        run: |
+          cd backend
+          python -m app.ml.scripts.promote_model \
+            --engine "$ENGINE" \
+            --version "$TARGET_VERSION" \
+            --action rollback \
+            --reason "$REASON" \
+            2>&1 | tee /tmp/rollback.log
+
+          DEMOTED=$(grep 'DEMOTED_VERSION=' /tmp/rollback.log | cut -d= -f2)
+          echo "demoted_version=$DEMOTED" >> $GITHUB_OUTPUT
+
+      - name: Hot-reload backend
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+          TARGET_VERSION: ${{ steps.target.outputs.rollback_version }}
+        run: |
+          HTTP_STATUS=$(curl -s -o /tmp/reload_response.json -w "%{http_code}" \
+            -X POST "${BACKEND_URL}/api/v1/admin/model/reload" \
+            -H "Authorization: Bearer ${DEPLOY_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"version\": \"${TARGET_VERSION}\", \"is_rollback\": true}")
+
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "::error::Rollback reload failed with HTTP $HTTP_STATUS"
+            cat /tmp/reload_response.json
+            exit 1
+          fi
+
+          echo "✅ Backend reload triggered"
+
+      - name: Verify rollback
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+          TARGET_VERSION: ${{ steps.target.outputs.rollback_version }}
+        run: |
+          sleep 10
+
+          for i in 1 2 3; do
+            SERVING=$(curl -s \
+              "${BACKEND_URL}/api/v1/admin/model/status" \
+              -H "Authorization: Bearer ${DEPLOY_TOKEN}" \
+              | python3 -c "import sys,json; print(json.load(sys.stdin).get('model_version',''))")
+
+            if [ "$SERVING" = "$TARGET_VERSION" ]; then
+              echo "✅ Rollback verified: now serving $SERVING"
+              exit 0
+            fi
+            echo "Attempt $i: serving $SERVING, expected $TARGET_VERSION"
+            sleep 5
+          done
+
+          echo "::error::Rollback verification failed"
+          exit 1
+
+      - name: Log rollback to audit
+        if: always()
+        env:
+          ENGINE: ${{ github.event.inputs.engine }}
+          TARGET_VERSION: ${{ steps.target.outputs.rollback_version }}
+          DEMOTED: ${{ steps.rollback.outputs.demoted_version }}
+          REASON: ${{ github.event.inputs.reason }}
+        run: |
+          cd backend
+          python -m app.ml.scripts.log_deployment \
+            --new-version "$TARGET_VERSION" \
+            --old-version "$DEMOTED" \
+            --status "${{ job.status }}" \
+            --trigger "manual-rollback" \
+            --reason "$REASON"
+
+      - name: Rollback summary
+        if: always()
+        env:
+          ENGINE: ${{ github.event.inputs.engine }}
+          TARGET_VERSION: ${{ steps.target.outputs.rollback_version }}
+          DEMOTED: ${{ steps.rollback.outputs.demoted_version }}
+          REASON: ${{ github.event.inputs.reason }}
+        run: |
+          echo "## 🔙 Emergency Rollback" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| | |" >> $GITHUB_STEP_SUMMARY
+          echo "|---|---|" >> $GITHUB_STEP_SUMMARY
+          echo "| Engine | $ENGINE |" >> $GITHUB_STEP_SUMMARY
+          echo "| Restored to | \`$TARGET_VERSION\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Demoted | \`$DEMOTED\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Reason | $REASON |" >> $GITHUB_STEP_SUMMARY
+          echo "| Status | ${{ job.status }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Triggered by | @${{ github.actor }} |" >> $GITHUB_STEP_SUMMARY

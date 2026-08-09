@@ -1,0 +1,11 @@
+venv/
+.venv/
+**/venv/
+**/.venv/
+**/__pycache__/
+node_modules/
+.checkpoints/
+.feature_cache/
+*.pyc
+*.log
+*.parquet
